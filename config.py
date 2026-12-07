@@ -9,7 +9,7 @@ from pathlib import Path
 
 APP_NAME = "DeskMate"
 APP_TITLE = "工位伴侣"
-APP_VERSION = "1.0.38"
+APP_VERSION = "1.0.39"
 
 def is_portable() -> bool:
     """是不是便携模式：打包运行 + exe 旁边有 portable.txt。

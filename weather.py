@@ -1,4 +1,9 @@
-"""天气：从 wttr.in 取当前温度与天气代码，并画成和界面同风格的矢量小图标。"""
+"""天气：从 Open-Meteo 取当前温度与天气代码，并画成和界面同风格的矢量小图标。
+
+数据源换过一版：原来用 wttr.in，2026-12 起它的地理编码整体故障
+（任何城市都返回 `location not found`，连经纬度也不行），卡片上天气直接空着。
+Open-Meteo 免费、不用 key，地理编码支持中文，响应也快。
+"""
 
 from __future__ import annotations
 
@@ -30,27 +35,31 @@ FOG = "fog"
 
 
 def kind_of(code: int) -> str:
-    """WWQ 天气代码 → 图标类型。"""
-    if code == 113:
+    """WMO 天气代码 → 图标类型（Open-Meteo 用的就是这套）。
+
+    0 晴 / 1~2 少云多云 / 3 阴 / 45·48 雾 / 51~57 毛毛雨 / 61~67 雨 /
+    71~77 雪 / 80~82 阵雨 / 85~86 阵雪 / 95 雷 / 96·99 雷夹冰雹
+    """
+    if code == 0:
         return SUN
-    if code == 116:
+    if code in (1, 2):
         return SUN_CLOUD
-    if code in (119, 122):
+    if code == 3:
         return CLOUD
-    if code in (143, 145, 146, 248, 260):
+    if code in (45, 48):
         return FOG
-    if code in (200, 386, 389, 392, 395):
-        return THUNDER
-    if code in (350, 362, 365, 374, 377):
-        return HAIL
-    if code in (
-        179, 182, 185, 227, 230, 317, 320, 323, 326, 329, 332, 335, 338,
-        368, 371,
-    ):
-        return SNOW
-    if code in (176, 263, 266, 293, 296, 299, 353):
+    if code in (51, 53, 55, 56, 57):
         return DRIZZLE
-    return RAIN
+    if code in (61, 63, 65, 66, 67, 80, 81, 82):
+        return RAIN
+    if code in (71, 73, 75, 77, 85, 86):
+        return SNOW
+    if code == 95:
+        return THUNDER
+    if code in (96, 99):
+        # 雷夹冰雹，用冰雹图标更醒目
+        return HAIL
+    return CLOUD
 
 
 SUN_COLOR = QColor("#FFC24D")
@@ -251,9 +260,32 @@ def draw_icon(painter: QPainter, rect: QRectF, kind: str) -> None:
 
 # ---------------------------------------------------------------- 网络
 
+GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
+FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+
+_logger = None
+
+
+def set_logger(fn) -> None:
+    """让主程序把日志函数挂进来，天气取不到时能留下原因。"""
+    global _logger
+    _logger = fn
+
+
+def _log(message: str) -> None:
+    if _logger is not None:
+        try:
+            _logger(message)
+        except Exception:
+            pass
+
 
 class WeatherService(QObject):
-    """异步取天气，失败就安静地不显示。"""
+    """异步取天气：先拿城市换经纬度，再按经纬度取实时温度。
+
+    失败时安静地不显示（卡片那个角留空就好），但会把原因写进日志 ——
+    之前全静默，出问题只能靠猜。
+    """
 
     updated = Signal(int, str, str)   # 温度, 图标类型, 地区名
 
@@ -264,6 +296,9 @@ class WeatherService(QObject):
         self.cfg = cfg
         self._nam = QNetworkAccessManager(self)
         self._busy = False
+        # 城市换来的坐标，同一城市不用每次都查
+        self._place: tuple[float, float, str] | None = None
+        self._place_city = ""
         self._timer = QTimer(self)
         self._timer.setInterval(self.REFRESH_MS)
         self._timer.timeout.connect(self.refresh)
@@ -273,36 +308,85 @@ class WeatherService(QObject):
     def refresh(self) -> None:
         if self._busy:
             return
-        self._busy = True
         city = (self.cfg["weather_city"] or "").strip()
-        path = urllib.parse.quote(city) if city else ""
-        url = QUrl(f"https://wttr.in/{path}?format=j1")
-        req = QNetworkRequest(url)
+        if not city:
+            _log("天气：没填城市，跳过（设置 → 天气城市）")
+            return
+        self._busy = True
+        if self._place is not None and self._place_city == city:
+            self._fetch_forecast()
+            return
+        self._geocode(city)
+
+    # ------------------------------------------------------------ 请求
+
+    def _get(self, url: str, handler) -> None:
+        req = QNetworkRequest(QUrl(url))
         req.setHeader(
             QNetworkRequest.KnownHeaders.UserAgentHeader,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DeskMate/1.0",
         )
         req.setTransferTimeout(9000)
         reply = self._nam.get(req)
-        reply.finished.connect(lambda r=reply: self._on_done(r))
+        reply.finished.connect(lambda r=reply: handler(r))
 
-    def _on_done(self, reply: QNetworkReply) -> None:
+    def _geocode(self, city: str) -> None:
+        name = urllib.parse.quote(city)
+        self._get(
+            f"{GEOCODE_URL}?name={name}&count=1&language=zh&format=json",
+            lambda r: self._on_geocode(r, city),
+        )
+
+    def _fetch_forecast(self) -> None:
+        if self._place is None:
+            self._busy = False
+            return
+        lat, lon, _ = self._place
+        self._get(
+            f"{FORECAST_URL}?latitude={lat}&longitude={lon}"
+            "&current=temperature_2m,weather_code&timezone=auto",
+            self._on_forecast,
+        )
+
+    # ------------------------------------------------------------ 回包
+
+    def _on_geocode(self, reply: QNetworkReply, city: str) -> None:
+        try:
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                _log(f"天气：查询城市「{city}」失败 · {reply.errorString()}")
+                self._busy = False
+                return
+            data = json.loads(bytes(reply.readAll()).decode("utf-8", "ignore"))
+            results = data.get("results") or []
+            if not results:
+                _log(f"天气：找不到城市「{city}」，换个写法试试")
+                self._busy = False
+                return
+            item = results[0]
+            area = str(item.get("name") or city)
+            self._place = (float(item["latitude"]), float(item["longitude"]), area)
+            self._place_city = city
+            self._fetch_forecast()
+        except Exception as exc:  # noqa: BLE001
+            _log(f"天气：解析城市失败 · {exc}")
+            self._busy = False
+        finally:
+            reply.deleteLater()
+
+    def _on_forecast(self, reply: QNetworkReply) -> None:
         self._busy = False
         try:
-            if reply.error() == QNetworkReply.NetworkError.NoError:
-                raw = bytes(reply.readAll()).decode("utf-8", "ignore")
-                data = json.loads(raw)
-                cur = data["current_condition"][0]
-                temp = int(round(float(cur["temp_C"])))
-                code = int(cur["weatherCode"])
-                area = ""
-                try:
-                    area = data["nearest_area"][0]["areaName"][0]["value"]
-                except Exception:
-                    pass
-                self.updated.emit(temp, kind_of(code), area)
-        except Exception:
-            pass
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                _log(f"天气：取实时天气失败 · {reply.errorString()}")
+                return
+            data = json.loads(bytes(reply.readAll()).decode("utf-8", "ignore"))
+            cur = data["current"]
+            temp = int(round(float(cur["temperature_2m"])))
+            code = int(cur["weather_code"])
+            area = self._place[2] if self._place else ""
+            self.updated.emit(temp, kind_of(code), area)
+        except Exception as exc:  # noqa: BLE001
+            _log(f"天气：解析实时天气失败 · {exc}")
         finally:
             reply.deleteLater()
 

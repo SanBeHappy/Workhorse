@@ -252,6 +252,25 @@ def main() -> int:
 
     check("关机日遇假顺延", shutdown_rollover)
 
+    def weather_mapping() -> None:
+        """WMO 天气代码要能落到图标上，未知代码也得有兜底。"""
+        import weather as w
+
+        cases = {
+            0: w.SUN, 1: w.SUN_CLOUD, 2: w.SUN_CLOUD, 3: w.CLOUD,
+            45: w.FOG, 48: w.FOG,
+            51: w.DRIZZLE, 55: w.DRIZZLE,
+            61: w.RAIN, 65: w.RAIN, 80: w.RAIN, 82: w.RAIN,
+            71: w.SNOW, 75: w.SNOW, 86: w.SNOW,
+            95: w.THUNDER, 96: w.HAIL, 99: w.HAIL,
+        }
+        for code, want in cases.items():
+            got = w.kind_of(code)
+            assert got == want, f"天气代码 {code} 应映射到 {want}，实际 {got}"
+        assert w.kind_of(12345) == w.CLOUD, "未知天气代码要有兜底图标"
+
+    check("天气代码映射", weather_mapping)
+
     # ---------------------------------------------------------------- 代码卫生
 
     def ui_font_glyphs() -> None:

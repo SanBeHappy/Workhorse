@@ -23,6 +23,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 import cup
 import idle
 import style as style_mod
+import weather
 import feishu
 import update
 import wrapup
@@ -132,6 +133,7 @@ class DeskMate:
         style_mod.set_current(self.cfg["card_style"])
         self.app.setFont(ui_font(12))
         cup.set_logger(log)
+        weather.set_logger(log)
         # 装有开机自启的用户如果把文件夹改名了，注册表还指着老路径，开机就不启动
         fixed = repair_autostart()
         if fixed:
