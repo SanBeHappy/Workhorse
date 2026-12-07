@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 WARN_BEFORE = 5 * 60          # 关机前 5 分钟提醒
 LATE_GRACE = 60               # 晚于目标时间超过这个秒数就不补关了
@@ -195,10 +195,18 @@ def cancel_pending() -> bool:
 
 
 class ShutdownScheduler:
-    """由主循环每 tick 调一次 check()，返回 warn / run / None。"""
+    """由主循环每 tick 调一次 check()，返回 warn / run / None。
 
-    def __init__(self, cfg) -> None:
+    生效星期选的是「哪一天关机」。如果那天正好放假（法定假日 / 调休之外），
+    就往前挪到最近的工作日：周五放假就周四关，周四也放假就周三关……
+    挪到本周一还没找到工作日的（整周放假），这一周就不关。
+    """
+
+    def __init__(self, cfg, is_workday=None) -> None:
         self.cfg = cfg
+        # 由外部注入「这天算不算工作日」，这样节假日 / 手动覆盖能一起生效；
+        # 没注入时退回最朴素的周一~周五，绝不让关机判定因为缺参数而失效
+        self._is_workday = is_workday or (lambda day: day.weekday() < 5)
         self._warned_date = ""
         self._fired_date = ""
 
@@ -218,11 +226,36 @@ class ShutdownScheduler:
     def skipped_today(self, now: datetime) -> bool:
         return (self.cfg["shutdown_skip_date"] or "") == now.strftime("%Y-%m-%d")
 
+    def planned_dates(self, now: datetime) -> set[date]:
+        """本周真正要关机的日子（已把撞上假期的日子往前顺延）。
+
+        每次现算不缓存：一天最多 7 个星期 × 7 次回溯，主循环 250ms 一跳
+        也就是几微秒，比「缓存忘了失效」的坑划算。
+        """
+        days = self.days()
+        if not days:
+            return set()
+        monday = now.date() - timedelta(days=now.weekday())
+        planned: set[date] = set()
+        for weekday in days:
+            cursor = monday + timedelta(days=weekday)
+            # 放假就往前挪，最多挪到本周一
+            while cursor >= monday and not self._is_workday(cursor):
+                cursor -= timedelta(days=1)
+            if cursor >= monday:
+                planned.add(cursor)
+        return planned
+
+    def planned_date(self, now: datetime) -> date | None:
+        """本周关机日里最早的那天（给界面显示用）。"""
+        dates = self.planned_dates(now)
+        return min(dates) if dates else None
+
     def target_of(self, now: datetime) -> datetime | None:
         """今天该不该关机、该在几点关；不该关返回 None。"""
-        if not self.enabled() or now.weekday() not in self.days():
+        if not self.enabled() or self.skipped_today(now):
             return None
-        if self.skipped_today(now):
+        if now.date() not in self.planned_dates(now):
             return None
         hour, minute = parse_hhmm(self.cfg["shutdown_time"])
         return now.replace(hour=hour, minute=minute, second=0, microsecond=0)

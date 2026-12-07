@@ -9,6 +9,14 @@
   · 卡片风格能来回切
   · 角色显示开关能开关
   · 关机测试流程的函数都在（不真的执行）
+  · 引擎整天走时不炸
+  · 午休时水杯水位冻结（1.0.35 修过又被覆盖回去的坑）
+  · 「距上次喝水」是真实分钟数，不是恒等于间隔
+  · 全项目没有重复定义（重复会让后一份静默覆盖前一份）
+
+关于最后一项：engine.py 曾被整段复制过一遍，`Engine.tick` 定义两次，
+结果 1.0.35 的喝水冻结逻辑被旧版覆盖，CHANGELOG 写着修好了、实际没生效。
+所以重复定义必须在自检里直接判死。
 """
 
 from __future__ import annotations
@@ -88,6 +96,247 @@ def main() -> int:
                 )
 
     check("引擎整天走时", engine_day_sweep)
+
+    # ---------------------------------------------------------------- 喝水回归
+
+    def _fake_engine(**overrides):
+        """独立造一个 Engine，不碰用户真实配置。"""
+        from datetime import datetime
+
+        from config import _copy_defaults
+        from engine import Engine
+
+        class Cfg(dict):
+            def save(self) -> None:
+                pass
+
+        cfg = Cfg(_copy_defaults())
+        cfg.update(
+            {
+                "start_work": "09:30",
+                "off_work": "18:00",
+                "drink_enabled": True,
+                "drink_interval": 30,
+                "lunch_enabled": True,
+                "lunch_start": "12:00",
+                "lunch_end": "13:00",
+                "sit_enabled": False,
+                "weekly_report_enabled": False,
+                "pre_alert_min": 0,
+                "work_days": [0, 1, 2, 3, 4],
+            }
+        )
+        cfg.update(overrides)
+        eng = Engine(cfg)
+        day = datetime(2026, 12, 7)          # 周一
+        eng.drink_start = day.replace(hour=9, minute=30)
+        # 先走一次上班时刻：引擎按设计会在「刚进入工作时段」时重新起算，
+        # 不先把基准坐实，后面所有断言都会被这一次重置带偏
+        eng.tick(day.replace(hour=9, minute=30))
+
+        def at(hour: int, minute: int, idle: float = 0.0):
+            eng.tick(day.replace(hour=hour, minute=minute), idle_seconds=idle)
+            return eng.snapshot
+
+        at.engine = eng                     # 挂上去，方便断言状态机内部
+        return at
+
+    def drink_freeze() -> None:
+        """午休时水位必须冻结，不能清零（否则「设了 30 分钟，过了 14 分钟杯子还是空的」）。"""
+        at = _fake_engine()
+        before = at(11, 59)
+        assert before.drink_ratio >= 1.0, f"11:59 本该是满水，实际 {before.drink_ratio:.2f}"
+        during = at(12, 30)
+        assert during.drink_ratio == before.drink_ratio, (
+            f"午休把水位改了：{before.drink_ratio:.2f} → {during.drink_ratio:.2f}"
+        )
+        assert during.drink_state == "full", f"午休时杯子不该空，实际 {during.drink_state}"
+        after = at(13, 30)
+        assert after.drink_ratio == 0.0, (
+            f"午休结束该重新起算，实际水位 {after.drink_ratio:.2f}"
+        )
+
+    check("午休水杯水位冻结", drink_freeze)
+
+    def drink_elapsed_real() -> None:
+        """悬停提示的分钟数必须跟着时间涨，不能卡在间隔值上。"""
+        at = _fake_engine()
+        assert at(9, 50).drink_elapsed == 20, "09:50 距上次喝水应是 20 分钟"
+        snap = at(11, 59)
+        assert snap.drink_elapsed == 149, (
+            f"11:59 距上次喝水应是 149 分钟，实际 {snap.drink_elapsed}"
+            "（恒等于间隔说明它算的是 interval - left，不是真实经过时间）"
+        )
+        frozen = at(12, 30)
+        assert frozen.drink_elapsed == 149, "午休时应冻结在离开时的分钟数"
+
+    check("距上次喝水是真实值", drink_elapsed_real)
+
+    def away_detection() -> None:
+        """键鼠静止超阈值就当人离开，久坐不计时也不催；回来重新计时。"""
+        at = _fake_engine(
+            sit_enabled=True, away_enabled=True, away_minutes=10, lunch_enabled=False
+        )
+        at(9, 30)
+        assert at(10, 20).sit_active, "坐着的时候应该在计时"
+
+        gone = at(10, 21, idle=20 * 60)
+        assert gone.sit_reason == "away", f"静止 20 分钟该判定离开，实际 {gone.sit_reason}"
+        assert not gone.sit_active, "离开时不该计久坐"
+        assert gone.sit_minutes == 0, f"离开时久坐要归零，实际 {gone.sit_minutes}"
+
+        back = at(10, 26, idle=3)
+        assert back.sit_reason == "ok", "动了鼠标应立刻恢复计时"
+        assert back.sit_minutes < 5, f"回来该重新计时，实际 {back.sit_minutes:.0f} 分钟"
+
+    check("离座自动检测", away_detection)
+
+    def holiday_calendar() -> None:
+        """法定假日休息、调休日上班、手动覆盖优先。"""
+        from datetime import date
+
+        import holidays
+
+        at = _fake_engine(holiday_skip=True)
+        eng = at.engine
+
+        assert not eng.is_workday(date(2026, 10, 1)), "2026 国庆该休息"
+        assert eng.is_workday(date(2026, 10, 10)), "2026-10-10 是调休上班"
+        assert eng.is_workday(date(2026, 12, 7)), "2026-12-07 是正常周一"
+        assert not eng.is_workday(date(2027, 1, 1)), "2027 元旦该休息"
+
+        eng.set_day_override(date(2026, 10, 1), "work")
+        assert eng.is_workday(date(2026, 10, 1)), "手动设成上班要生效"
+        eng.set_day_override(date(2026, 10, 1), "")
+        assert not eng.is_workday(date(2026, 10, 1)), "取消覆盖后要回到节假日"
+
+        assert holidays.covered(date(2027, 12, 31)), "内置表应覆盖到 2027 年底"
+
+    check("节假日与调休", holiday_calendar)
+
+    def shutdown_rollover() -> None:
+        """关机日撞上假期要往前顺延：周五放假 → 周四，周四也放 → 周三；整周放假就不关。"""
+        from datetime import datetime
+
+        from shutdown import ShutdownScheduler
+
+        at = _fake_engine(
+            holiday_skip=True,
+            shutdown_enabled=True,
+            shutdown_days=[4],
+            shutdown_time="18:00",
+        )
+        eng = at.engine
+        sch = ShutdownScheduler(eng.cfg, eng.is_workday)
+
+        # 国庆周：10/2 周五放假，10/1 周四也放假 → 落在 9/30 周三
+        assert sch.target_of(datetime(2026, 9, 30, 18, 0)) is not None, (
+            f"国庆周该在 9/30 关 | enabled={sch.enabled()} days={sch.days()}"
+            f" planned={sorted(str(d) for d in sch.planned_dates(datetime(2026, 9, 30, 18, 0)))}"
+            f" skip={sch.skipped_today(datetime(2026, 9, 30, 18, 0))}"
+        )
+        assert sch.target_of(datetime(2026, 10, 1, 18, 0)) is None, "10/1 是假日不该关"
+        assert sch.target_of(datetime(2026, 10, 2, 18, 0)) is None, "10/2 是假日不该关"
+
+        # 正常周：周五照常关，周四不关
+        assert sch.target_of(datetime(2026, 12, 11, 18, 0)) is not None, "正常周五该关"
+        assert sch.target_of(datetime(2026, 12, 10, 18, 0)) is None, "正常周四不该关"
+
+        # 春节整周放假 → 这一周不关
+        assert not sch.planned_dates(datetime(2026, 2, 18, 18, 0)), "整周放假不该安排关机"
+
+        # 手动把周五设成休息，也要顺延到周四
+        eng.set_day_override(datetime(2026, 12, 11).date(), "off")
+        assert sch.target_of(datetime(2026, 12, 10, 18, 0)) is not None, "周五被设休息，该挪到周四"
+        eng.set_day_override(datetime(2026, 12, 11).date(), "")
+
+    check("关机日遇假顺延", shutdown_rollover)
+
+    # ---------------------------------------------------------------- 代码卫生
+
+    def ui_font_glyphs() -> None:
+        """界面文案不能出现字库没有的字 —— 像素字体缺字会直接渲染成方块。
+
+        Ark Pixel 这几份子集缺了「即」「执」「窗」等常用字，
+        “立即执行”在像素风下会变成“□□执行”，所以文案要绕开它们。
+        """
+        import ast
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent
+
+        # 没装 fontTools 时的兜底：当前字体文件实际缺的字
+        fallback_missing = set("即执窗拖惑缘警滚瞬擎然")
+        try:
+            from fontTools.ttLib import TTFont
+
+            cmap = TTFont(
+                root / "assets" / "fonts" / "ark-pixel-12px.ttf", fontNumber=0
+            ).getBestCmap()
+
+            def lacks(ch: str) -> bool:
+                return ord(ch) not in cmap
+
+        except Exception:  # noqa: BLE001
+            def lacks(ch: str) -> bool:
+                return ch in fallback_missing
+
+        bad: list[str] = []
+        for name in ("settings.py", "theme_ui.py", "toast.py"):
+            tree = ast.parse((root / name).read_text("utf-8"))
+            docs = set()
+            for node in ast.walk(tree):
+                body = getattr(node, "body", None)
+                if not isinstance(body, list) or not body:
+                    continue
+                first = body[0]
+                if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
+                    if isinstance(first.value.value, str):
+                        docs.add(id(first.value))
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                    continue
+                if id(node) in docs:      # docstring 不渲染，不参与检查
+                    continue
+                chars = [
+                    c for c in node.value if "\u4e00" <= c <= "\u9fff" and lacks(c)
+                ]
+                if chars:
+                    bad.append(
+                        f"{name}:{node.lineno} 缺「{''.join(sorted(set(chars)))}」"
+                        f"（{node.value[:20]}）"
+                    )
+        assert not bad, "界面文案用了字库没有的字，会显示成方块：" + "；".join(bad)
+
+    check("界面文案无缺字", ui_font_glyphs)
+
+    def no_duplicate_defs() -> None:
+        """同名函数/类定义两次，后一份会静默覆盖前一份 —— 直接判失败。"""
+        import ast
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent
+        files = list(root.glob("*.py")) + list((root / "tools").glob("*.py"))
+        problems: list[str] = []
+        for path in files:
+            tree = ast.parse(path.read_text("utf-8"))
+            scopes = [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+            for scope in scopes:
+                seen: dict[str, int] = {}
+                for node in scope.body:
+                    if not isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                        continue
+                    if node.name in seen:
+                        scope_name = "" if scope is tree else f"{scope.name}."
+                        problems.append(
+                            f"{path.name}:{node.lineno} {scope_name}{node.name}"
+                            f"（首次在 {seen[node.name]} 行）"
+                        )
+                    else:
+                        seen[node.name] = node.lineno
+        assert not problems, "重复定义：" + "；".join(problems)
+
+    check("无重复定义", no_duplicate_defs)
 
     def shutdown_api() -> None:
         import shutdown

@@ -209,7 +209,7 @@ class UpdateDialog(DarkDialog):
         footer.addStretch(1)
         self.later = self._ghost("以后再说", 92)
         self.later.clicked.connect(self.reject)
-        self.go = self._primary("立即更新")
+        self.go = self._primary("马上更新")
         self.go.clicked.connect(self._start_download)
         footer.addWidget(self.later)
         footer.addSpacing(8)

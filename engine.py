@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import List, Optional
 
+import holidays
+
 PRE, WORK, OFF, REST = "pre", "work", "off", "rest"
 
 
@@ -76,9 +78,11 @@ class Engine:
         self._drink_prev_active: bool | None = None
         self._drink_frozen = 0.0      # 午休/下班时冻结的水位，别显示成空杯
         self._drink_frozen_left = 0
+        self._drink_frozen_elapsed = 0  # 同时冻结「距上次喝水」的真实分钟数
         self.sit_start = datetime.now()
         self.sit_alerts = 0
         self.sit_last_alert: Optional[datetime] = None
+        self._last_sit_reason: Optional[str] = None
         self.sit_alert_gap = max(3, int(cfg["sit_snooze"] or 5))
         self.pause_until: Optional[datetime] = None
         self.off_again_at: Optional[datetime] = None
@@ -92,17 +96,28 @@ class Engine:
         self.sit_alerts = 0
         self.sit_last_alert = None
 
-    @staticmethod
-    def _is_month_last_workday(now: datetime, work_days: list[int]) -> bool:
+    def _is_week_last_workday(self, now: datetime) -> bool:
+        """今天之后到本周日，还有没有工作日；没有就说明今天是本周最后一个工作日。
+
+        不能只看「星期几 == 工作日的最大值」：周五放假、周六补班的那一周，
+        周报就该在周六提醒，而不是干脆不提醒。
+        """
+        today = now.date()
+        for offset in range(1, 7 - today.weekday()):
+            if self.is_workday(today + timedelta(days=offset)):
+                return False
+        return True
+
+    def _is_month_last_workday(self, now: datetime) -> bool:
         """今天是不是本月最后一个工作日（后面没有工作日了）。"""
         import calendar
 
         last_day = calendar.monthrange(now.year, now.month)[1]
-        for day in range(last_day, now.day - 1, -1):
-            candidate = now.replace(day=day).date()
-            if candidate.weekday() in work_days:
-                return candidate == now.date()
-        return False
+        today = now.date()
+        for day in range(today.day + 1, last_day + 1):
+            if self.is_workday(date(now.year, now.month, day)):
+                return False
+        return True
 
     def mark_report_done(self) -> None:
         """点了「写过了」：今天不再提醒（写进配置，重启也不提醒）。"""
@@ -162,7 +177,8 @@ class Engine:
 
     # ------------------------------------------------------------ 主循环
 
-    def tick(self, now: datetime) -> List[Event]:
+    def tick(self, now: datetime, idle_seconds: float = 0.0) -> List[Event]:
+        """走一次。idle_seconds = 距上次键鼠输入的秒数（用来判断人在不在）。"""
         events: List[Event] = []
 
         if self._day != now.date():
@@ -175,7 +191,7 @@ class Engine:
         prev = self._last
         self._last = now
 
-        workday = now.weekday() in (self.cfg["work_days"] or [])
+        workday = self.is_workday(now.date())
         off_t = parse_time(self.cfg["off_work"], "18:00")
         start_t = parse_time(self.cfg["start_work"], "09:30")
         off_dt = datetime.combine(now.date(), off_t)
@@ -201,16 +217,15 @@ class Engine:
         # 本周最后一个工作日到点提醒写周报
         report_due = False
         if workday and self.cfg["weekly_report_enabled"]:
-            days = list(self.cfg["work_days"] or [])
             at = parse_time(self.cfg["weekly_report_time"], "17:40")
             trigger = now.replace(hour=at.hour, minute=at.minute, second=0, microsecond=0)
-            if days and now.weekday() == max(days):
+            if self._is_week_last_workday(now):
                 report_due = now >= trigger
                 # 过了提醒时间就补一次（包括 17:40 之后才开机的场景）
                 done_today = self.cfg["report_done_date"] == now.date().isoformat()
                 if now >= trigger and not done_today and self._report_day != now.date():
                     self._report_day = now.date()
-                    monthly = self._is_month_last_workday(now, days)
+                    monthly = self._is_month_last_workday(now)
                     events.append(Event("weekly_report", monthly=monthly))
 
         # ---- 阶段判定 ----
@@ -232,6 +247,14 @@ class Engine:
             self.pause_until = None
 
         lunch = self._in_lunch(now)
+        # 人不在工位（键鼠静止超阈值）就别再催了：去开会 / 接水 / 上厕所，
+        # 回来坐下重新计时，而不是回来就被「你已经坐了 47 分钟」迎面砸一下
+        away_minutes = max(1, int(self.cfg["away_minutes"] or 10))
+        away = bool(
+            self.cfg["away_enabled"]
+            and self.cfg["sit_enabled"]
+            and idle_seconds >= away_minutes * 60
+        )
         if not workday:
             sit_reason = "rest"
         elif now < start_dt:
@@ -244,10 +267,21 @@ class Engine:
             sit_reason = "paused"
         elif lunch:
             sit_reason = "lunch"
+        elif away:
+            sit_reason = "away"        # 人不在，等回来重新计时
         else:
             sit_reason = "ok"
 
         sit_active = sit_reason == "ok"
+
+        # 刚从「不计时」回到「计时」（离开回来 / 暂停结束 / 到上班点）：
+        # 从回来这一刻起算。只靠下面那句「不计时就 sit_start = now」不够 ——
+        # 中间要是隔了一段没 tick（笔记本合盖、被挂起），差值会虚高一大截。
+        if sit_active and self._last_sit_reason not in (None, "ok"):
+            self.sit_start = now
+            self.sit_alerts = 0
+            self.sit_last_alert = None
+        self._last_sit_reason = sit_reason
 
         if not sit_active:
             self.sit_start = now
@@ -281,6 +315,7 @@ class Engine:
         drink_state = "empty"
         drink_left = 0
         drink_ratio = 0.0
+        drink_elapsed = 0
         cups = int(self.cfg["drink_cups"] or 0)
         if str(self.cfg["drink_cups_date"] or "") != now.date().isoformat():
             cups = 0
@@ -314,245 +349,18 @@ class Engine:
                         self.drink_last_alert = None
             elif ratio >= 0.75:
                 drink_state = "half"
+            # 真实经过的分钟数，超过间隔后继续往上涨（悬停提示要看这个）
+            drink_elapsed = int(elapsed)
             self._drink_frozen = drink_ratio
             self._drink_frozen_left = max(0, int(round(interval - elapsed)))
+            self._drink_frozen_elapsed = drink_elapsed
         else:
             # 午休 / 下班 / 关了提醒：水位停在离开时的样子，不归零
             self._drink_prev_active = False
             drink_ratio = self._drink_frozen
             drink_left = self._drink_frozen_left
+            drink_elapsed = self._drink_frozen_elapsed
             drink_state = "full" if drink_ratio >= 1.0 else ("half" if drink_ratio >= 0.75 else "empty")
-
-        self.snapshot = Snapshot()
-
-    # ------------------------------------------------------------ 对外动作
-
-    def stand_up(self) -> None:
-        """用户表示已经起身，重新计时。"""
-        self.sit_start = datetime.now()
-        self.sit_alerts = 0
-        self.sit_last_alert = None
-
-    @staticmethod
-    def _is_month_last_workday(now: datetime, work_days: list[int]) -> bool:
-        """今天是不是本月最后一个工作日（后面没有工作日了）。"""
-        import calendar
-
-        last_day = calendar.monthrange(now.year, now.month)[1]
-        for day in range(last_day, now.day - 1, -1):
-            candidate = now.replace(day=day).date()
-            if candidate.weekday() in work_days:
-                return candidate == now.date()
-        return False
-
-    def mark_report_done(self) -> None:
-        """点了「写过了」：今天不再提醒（写进配置，重启也不提醒）。"""
-        self.cfg["report_done_date"] = datetime.now().date().isoformat()
-        self.cfg.save()
-
-    def reset_drink(self) -> None:
-        """手动把喝水计时归零，不记杯数（菜单里的「喝水重置」用）。"""
-        self.drink_start = datetime.now()
-        self.drink_alerts = 0
-        self.drink_last_alert = None
-
-    def snooze_drink(self, minutes: int = 10) -> None:
-        """「10 分钟后」：用户有响应，本轮计数清零，到点再催一次。"""
-        self.drink_last_alert = datetime.now() - timedelta(
-            minutes=max(0, DRINK_ALERT_GAP - max(1, minutes))
-        )
-        self.drink_alerts = 0
-
-    def drink_done(self) -> None:
-        """点了水杯：记一杯，从头计时。"""
-        self.drink_start = datetime.now()
-        self.drink_alerts = 0
-        self.drink_last_alert = None
-        today = datetime.now().date().isoformat()
-        cups = int(self.cfg["drink_cups"] or 0)
-        if str(self.cfg["drink_cups_date"] or "") != today:
-            cups = 0
-        self.cfg["drink_cups"] = cups + 1
-        self.cfg["drink_cups_date"] = today
-        self.cfg.save()
-
-    def snooze_report(self, minutes: int = 10) -> None:
-        """周报提醒「10 分钟后」：到点再催一次。"""
-        self.report_again_at = datetime.now() + timedelta(minutes=max(1, minutes))
-
-    def snooze_sit(self) -> None:
-        """稍后再说：不休止计时，只是延后下一次打扰。"""
-        minutes = max(1, int(self.cfg["sit_snooze"] or 5))
-        self.sit_last_alert = datetime.now()
-        self.sit_alert_gap = minutes
-        if self.sit_alerts >= 3:
-            self.sit_alerts = 1
-
-    def pause_sit(self, minutes: int = 30) -> None:
-        self.pause_until = datetime.now() + timedelta(minutes=minutes)
-        self.sit_start = self.pause_until
-        self.sit_alerts = 0
-        self.sit_last_alert = None
-
-    def resume_sit(self) -> None:
-        self.pause_until = None
-        self.stand_up()
-
-    def snooze_off(self, minutes: int = 10) -> None:
-        self.off_again_at = datetime.now() + timedelta(minutes=minutes)
-
-    # ------------------------------------------------------------ 主循环
-
-    def tick(self, now: datetime) -> List[Event]:
-        events: List[Event] = []
-
-        if self._day != now.date():
-            self._day = now.date()
-            self.sit_start = now
-            self.sit_alerts = 0
-            self.sit_last_alert = None
-            self.off_again_at = None
-
-        prev = self._last
-        self._last = now
-
-        workday = now.weekday() in (self.cfg["work_days"] or [])
-        off_t = parse_time(self.cfg["off_work"], "18:00")
-        start_t = parse_time(self.cfg["start_work"], "09:30")
-        off_dt = datetime.combine(now.date(), off_t)
-        start_dt = datetime.combine(now.date(), start_t)
-        pre_min = max(0, int(self.cfg["pre_alert_min"] or 0))
-
-        # ---- 下班提醒 ----
-        if workday:
-            pre_dt = off_dt - timedelta(minutes=pre_min)
-            if pre_min and prev < pre_dt <= now and now < off_dt:
-                events.append(Event("pre_off", minutes=pre_min))
-            if prev < off_dt <= now:
-                events.append(Event("off_work"))
-
-        if self.off_again_at and now >= self.off_again_at:
-            self.off_again_at = None
-            events.append(Event("off_again"))
-
-        if self.report_again_at and now >= self.report_again_at:
-            self.report_again_at = None
-            events.append(Event("weekly_report"))
-
-        # 本周最后一个工作日到点提醒写周报
-        report_due = False
-        if workday and self.cfg["weekly_report_enabled"]:
-            days = list(self.cfg["work_days"] or [])
-            at = parse_time(self.cfg["weekly_report_time"], "17:40")
-            trigger = now.replace(hour=at.hour, minute=at.minute, second=0, microsecond=0)
-            if days and now.weekday() == max(days):
-                report_due = now >= trigger
-                # 过了提醒时间就补一次（包括 17:40 之后才开机的场景）
-                done_today = self.cfg["report_done_date"] == now.date().isoformat()
-                if now >= trigger and not done_today and self._report_day != now.date():
-                    self._report_day = now.date()
-                    monthly = self._is_month_last_workday(now, days)
-                    events.append(Event("weekly_report", monthly=monthly))
-
-        # ---- 阶段判定 ----
-        if not workday:
-            phase = REST
-        elif now >= off_dt:
-            phase = OFF
-        elif pre_min and now >= off_dt - timedelta(minutes=pre_min):
-            phase = PRE
-        else:
-            phase = WORK
-
-        span = (off_dt - start_dt).total_seconds() or 1.0
-        progress = (now - start_dt).total_seconds() / span
-
-        # ---- 久坐计时 ----
-        paused = bool(self.pause_until and now < self.pause_until)
-        if self.pause_until and not paused:
-            self.pause_until = None
-
-        lunch = self._in_lunch(now)
-        if not workday:
-            sit_reason = "rest"
-        elif now < start_dt:
-            sit_reason = "before"      # 还没到上班时间，不计时
-        elif now >= off_dt:
-            sit_reason = "after"       # 已经下班，不计时
-        elif not self.cfg["sit_enabled"]:
-            sit_reason = "off"
-        elif paused:
-            sit_reason = "paused"
-        elif lunch:
-            sit_reason = "lunch"
-        else:
-            sit_reason = "ok"
-
-        sit_active = sit_reason == "ok"
-
-        if not sit_active:
-            self.sit_start = now
-            self.sit_alerts = 0
-            self.sit_last_alert = None
-            sit_minutes = 0.0
-        else:
-            sit_minutes = max(0.0, (now - self.sit_start).total_seconds() / 60.0)
-            target = max(5, int(self.cfg["sit_interval"] or 45))
-            # 前三次按用户选择的间隔催，之后拉长到 30 分钟一次，最多七次
-            if self.sit_alerts < 3:
-                gap = max(3, int(getattr(self, "sit_alert_gap", self.cfg["sit_snooze"] or 5)))
-            else:
-                gap = 30
-            if sit_minutes >= target and self.sit_alerts < 7:
-                due = (
-                    self.sit_last_alert is None
-                    or (now - self.sit_last_alert) >= timedelta(minutes=gap)
-                )
-                if due:
-                    self.sit_last_alert = now
-                    self.sit_alerts += 1
-                    events.append(
-                        Event("sit", minutes=int(sit_minutes), hard=self.sit_alerts >= 3)
-                    )
-
-        # ---- 喝水 ----
-        # 只跟「工作时段」有关，不看久坐开关，也不受「暂停久坐提醒」影响
-        drink_active = workday and start_dt <= now < off_dt and not lunch
-        interval = max(MIN_DRINK_INTERVAL, int(self.cfg["drink_interval"] or 30))
-        drink_state = "empty"
-        drink_left = 0
-        drink_ratio = 0.0
-        cups = int(self.cfg["drink_cups"] or 0)
-        if str(self.cfg["drink_cups_date"] or "") != now.date().isoformat():
-            cups = 0
-        if self.cfg["drink_enabled"] and drink_active:
-            interval = max(MIN_DRINK_INTERVAL, int(self.cfg["drink_interval"] or 30))
-            elapsed = max(0.0, (now - self.drink_start).total_seconds() / 60.0)
-            ratio = elapsed / interval
-            drink_left = max(0, int(round(interval - elapsed)))
-            drink_ratio = min(1.0, max(0.0, ratio))
-            if ratio >= 1.0:
-                drink_state = "full"
-                due = (
-                    self.drink_last_alert is None
-                    or (now - self.drink_last_alert).total_seconds() >= DRINK_ALERT_GAP * 60
-                )
-                if due:
-                    if self.drink_alerts < DRINK_MAX_ALERTS:
-                        self.drink_alerts += 1
-                        self.drink_last_alert = now
-                        events.append(Event("drink"))
-                    else:
-                        # 催了三次还是没喝，当作这次漏掉，重新起一轮，别一直卡在满水
-                        self.drink_start = now
-                        self.drink_alerts = 0
-                        self.drink_last_alert = None
-            elif ratio >= 0.75:
-                drink_state = "half"
-        else:
-            self.drink_start = now
-            self.drink_alerts = 0
-            self.drink_last_alert = None
 
         self.snapshot = Snapshot(
             now=now,
@@ -561,7 +369,7 @@ class Engine:
             seconds_left=int((off_dt - now).total_seconds()),
             day_progress=max(0.0, min(1.0, progress)),
             sit_minutes=sit_minutes,
-            sit_target=int(self.cfg["sit_interval"] or 45),
+            sit_target=max(5, int(self.cfg["sit_interval"] or 45)),
             sit_active=sit_active,
             sit_reason=sit_reason,
             paused=paused,
@@ -570,14 +378,59 @@ class Engine:
             drink_cups=cups,
             drink_left=drink_left,
             drink_ratio=drink_ratio,
-            drink_elapsed=(
-                max(0, interval - drink_left) if drink_ratio > 0 else 0
-            ),
+            drink_elapsed=drink_elapsed,
             drink_interval=interval,
         )
         return events
 
     # ------------------------------------------------------------ 内部
+
+    def day_status(self, day: date) -> tuple[bool, str]:
+        """这天算不算工作日，以及原因。
+
+        优先级：手动覆盖 > 法定节假日 / 调休 > 星期设置。
+        返回 (是否工作日, 说明)，说明给界面显示用。
+        """
+        overrides = self.cfg["day_overrides"]
+        if isinstance(overrides, dict):
+            value = overrides.get(day.isoformat())
+            if value == "off":
+                return False, "手动设为休息"
+            if value == "work":
+                return True, "手动设为上班"
+
+        if self.cfg["holiday_skip"]:
+            name = holidays.holiday_name(day)
+            if name:
+                return False, f"{name}假期"
+            if holidays.is_makeup_workday(day):
+                return True, "调休上班"
+
+        weekday_ok = day.weekday() in (self.cfg["work_days"] or [])
+        return weekday_ok, ""
+
+    def is_workday(self, day: date) -> bool:
+        return self.day_status(day)[0]
+
+    def set_day_override(self, day: date, value: str) -> None:
+        """把某天钉成休息（off）或上班（work），value 传空串就恢复自动。"""
+        raw = self.cfg["day_overrides"]
+        # 先拷一份再改：DEFAULTS 里的 dict 是全局共享的，
+        # 原地写会把默认值也一起改掉，后面新建的实例就带着上一个人的覆盖
+        overrides = dict(raw) if isinstance(raw, dict) else {}
+        key = day.isoformat()
+        if value:
+            overrides[key] = value
+        else:
+            overrides.pop(key, None)
+        # 只留最近 30 天，别让配置文件越滚越大
+        fresh = {
+            k: v
+            for k, v in overrides.items()
+            if k >= (day - timedelta(days=30)).isoformat()
+        }
+        self.cfg["day_overrides"] = fresh
+        self.cfg.save()
 
     def in_lunch(self, now: datetime) -> bool:
         """当前是否在午休时段（供界面层判断）。"""

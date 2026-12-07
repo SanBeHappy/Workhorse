@@ -9,7 +9,7 @@ from pathlib import Path
 
 APP_NAME = "DeskMate"
 APP_TITLE = "工位伴侣"
-APP_VERSION = "1.0.36"
+APP_VERSION = "1.0.37"
 
 def _resolve_data_dir() -> Path:
     """默认存 %APPDATA%；如果 exe 旁边有 portable.txt，就存到 exe 同级的 DeskMate-data。
@@ -33,6 +33,10 @@ DEFAULTS: dict = {
     "off_work": "18:00",
     "pre_alert_min": 15,
     "work_days": [0, 1, 2, 3, 4],
+    # 法定节假日 / 调休：开启后放假自动休息、补班日自动上班
+    "holiday_skip": True,
+    # 手动覆盖某一天："2026-12-08": "off"（休息）/ "work"（上班），优先于上面两条
+    "day_overrides": {},
     # 久坐
     "sit_enabled": True,
     "sit_interval": 45,
@@ -40,6 +44,9 @@ DEFAULTS: dict = {
     "lunch_enabled": True,
     "lunch_start": "12:00",
     "lunch_end": "13:30",
+    # 离座检测：键鼠静止超过 away_minutes 分钟就当人不在，久坐计时暂停
+    "away_enabled": True,
+    "away_minutes": 10,
     # 喝水
     "drink_enabled": True,
     "drink_interval": 30,
@@ -70,11 +77,28 @@ DEFAULTS: dict = {
 }
 
 
+def _copy_defaults() -> dict:
+    """把 DEFAULTS 拷一份，list / dict 也要单独复制。
+
+    直接 `dict(DEFAULTS)` 是浅拷贝：所有 Config 实例共用同一个 work_days 列表、
+    同一个 day_overrides 字典，任何一处原地修改都会污染全局默认值。
+    """
+    out: dict = {}
+    for key, value in DEFAULTS.items():
+        if isinstance(value, list):
+            out[key] = list(value)
+        elif isinstance(value, dict):
+            out[key] = dict(value)
+        else:
+            out[key] = value
+    return out
+
+
 class Config:
     """极简 dict 封装，读不到就用默认值。"""
 
     def __init__(self) -> None:
-        self._d = dict(DEFAULTS)
+        self._d = _copy_defaults()
         self.load()
 
     def load(self) -> None:

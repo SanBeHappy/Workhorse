@@ -324,6 +324,14 @@ class SettingsWindow(QDialog):
         chips.addStretch(1)
         body.addLayout(chips)
 
+        body.addSpacing(10)
+        self.holiday_check = Check("法定节假日自动休息、调休日自动上班")
+        body.addWidget(self.holiday_check)
+        body.addSpacing(5)
+        body.addWidget(
+            self._hint("按国家公布的放假安排自动调整")
+        )
+
         body.addSpacing(14)
         body.addWidget(self._divider())
         body.addSpacing(10)
@@ -357,6 +365,17 @@ class SettingsWindow(QDialog):
         lunch_row.addWidget(self.lunch_end)
         lunch_row.addStretch(1)
         body.addLayout(lunch_row)
+
+        body.addSpacing(10)
+        self.away_check = Check("人离开工位时暂停久坐计时")
+        body.addWidget(self.away_check)
+        body.addSpacing(7)
+        self.away_spin = NumField(2, 60, step=1)
+        body.addLayout(self._value_row("键鼠静止", self.away_spin, "分钟"))
+        body.addSpacing(5)
+        body.addWidget(
+            self._hint("去开会、接水回来不再被立刻催")
+        )
 
         body.addSpacing(14)
         body.addWidget(self._divider())
@@ -415,7 +434,10 @@ class SettingsWindow(QDialog):
         body.addLayout(self._value_row("关机时间", self.shutdown_time, ""))
         body.addSpacing(7)
         body.addWidget(
-            self._hint("关机前 5 分钟会提醒一次，那时可以选「今晚不关」")
+            self._hint(
+                "选中的那天如果放假，会提前到最近的工作日（周五放假就周四关）。"
+                "关机前 5 分钟会提醒一次，那时可以选「今晚不关」"
+            )
         )
         body.addSpacing(9)
         test_row = QHBoxLayout()
@@ -440,12 +462,12 @@ class SettingsWindow(QDialog):
         body.addWidget(self.wrapup_check)
         body.addSpacing(7)
         body.addWidget(
-            self._hint("只在下班时间点触发一次；自动关机的那天不执行")
+            self._hint("只在下班时间点触发一次；关机那天会跳过")
         )
         body.addSpacing(9)
         try_row = QHBoxLayout()
         try_row.setContentsMargins(0, 0, 0, 0)
-        try_btn = QPushButton("立即执行一次")
+        try_btn = QPushButton("马上试一次")
         try_btn.setObjectName("mini")
         try_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         try_btn.setFixedHeight(28)
@@ -478,7 +500,7 @@ class SettingsWindow(QDialog):
             style_row.addWidget(chip, 1)
         body.addLayout(style_row)
         body.addSpacing(7)
-        body.addWidget(self._hint("切换立即生效，不用点保存；设置面板会一起换"))
+        body.addWidget(self._hint("切换马上生效，不用点保存；设置面板会一起换"))
         body.addSpacing(14)
         body.addWidget(self._divider())
         body.addSpacing(10)
@@ -568,6 +590,7 @@ class SettingsWindow(QDialog):
         label = QLabel(text)
         label.setObjectName("hint")
         label.setFont(ui_font(12))
+        label.setWordWrap(True)      # 面板固定 452 宽，长提示要自己折行，不然会被裁掉
         return label
 
     def _value_row(self, text: str, widget: QWidget, unit: str) -> QGridLayout:
@@ -601,11 +624,14 @@ class SettingsWindow(QDialog):
         days = self.cfg["work_days"] or []
         for index, chip in enumerate(self.week_buttons):
             chip.setChecked(index in days)
+        self.holiday_check.setChecked(bool(self.cfg["holiday_skip"]))
         self.sit_check.setChecked(bool(self.cfg["sit_enabled"]))
         self.sit_spin.setValue(int(self.cfg["sit_interval"] or 45))
         self.lunch_check.setChecked(bool(self.cfg["lunch_enabled"]))
         self.lunch_start.setTime(_to_qtime(self.cfg["lunch_start"], "12:00"))
         self.lunch_end.setTime(_to_qtime(self.cfg["lunch_end"], "13:30"))
+        self.away_check.setChecked(bool(self.cfg["away_enabled"]))
+        self.away_spin.setValue(int(self.cfg["away_minutes"] or 10))
         self.drink_check.setChecked(bool(self.cfg["drink_enabled"]))
         self.drink_spin.setValue(int(self.cfg["drink_interval"] or 60))
         self.report_check.setChecked(bool(self.cfg["weekly_report_enabled"]))
@@ -646,8 +672,8 @@ class SettingsWindow(QDialog):
     def _try_wrapup(self) -> None:
         answer = QMessageBox.question(
             self,
-            "立即执行下班收尾",
-            "会立刻结束微信进程、回到桌面并关闭显示器。\n确定现在执行吗？",
+            "马上试一次下班收尾",
+            "会立刻结束微信进程、回到桌面并关闭显示器。\n确定现在跑一次吗？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -664,8 +690,11 @@ class SettingsWindow(QDialog):
                 "off_work": self.off_edit.time().toString("HH:mm"),
                 "pre_alert_min": self.pre_spin.value(),
                 "work_days": days,
+                "holiday_skip": self.holiday_check.isChecked(),
                 "sit_enabled": self.sit_check.isChecked(),
                 "sit_interval": self.sit_spin.value(),
+                "away_enabled": self.away_check.isChecked(),
+                "away_minutes": self.away_spin.value(),
                 "lunch_enabled": self.lunch_check.isChecked(),
                 "lunch_start": self.lunch_start.time().toString("HH:mm"),
                 "lunch_end": self.lunch_end.time().toString("HH:mm"),

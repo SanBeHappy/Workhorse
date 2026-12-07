@@ -22,6 +22,7 @@ from PySide6.QtGui import QActionGroup
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 import cup
+import idle
 import style as style_mod
 import feishu
 import update
@@ -108,7 +109,7 @@ class DeskMate:
             log(f"开机自启路径已修正：{fixed}")
         log(f"启动 v{APP_VERSION} · 安装目录 {Path(sys.executable).resolve().parent}")
         self.engine = Engine(self.cfg)
-        self.shutdown = ShutdownScheduler(self.cfg)
+        self.shutdown = ShutdownScheduler(self.cfg, self.engine.is_workday)
         self._wrapup_date = ""
         self.toasts = ToastManager(self.cfg)
         if update.update_failed():
@@ -175,6 +176,12 @@ class DeskMate:
         self.action_character.setCheckable(True)
         self.action_character.setChecked(bool(self.cfg["show_character"]))
         self.action_character.triggered.connect(self.toggle_character)
+        self.action_day_off = menu.addAction("今天不上班")
+        self.action_day_off.setCheckable(True)
+        self.action_day_off.triggered.connect(lambda: self.set_day_override("off"))
+        self.action_day_work = menu.addAction("今天照常上班")
+        self.action_day_work.setCheckable(True)
+        self.action_day_work.triggered.connect(lambda: self.set_day_override("work"))
         menu.addSeparator()
         self.action_update = menu.addAction(f"检查更新(V{APP_VERSION})")
         self.action_update.triggered.connect(self.check_update)
@@ -205,6 +212,29 @@ class DeskMate:
             )
         else:
             self.action_drink.setText("喝水重置（提醒已关闭）")
+
+        # 今天的临时覆盖：勾上哪项就是哪项，再点一次取消
+        today = datetime.now().date()
+        override = ""
+        overrides = self.cfg["day_overrides"]
+        if isinstance(overrides, dict):
+            override = overrides.get(today.isoformat(), "")
+        self.action_day_off.setChecked(override == "off")
+        self.action_day_work.setChecked(override == "work")
+        auto_note = self.engine.day_status(today)[1] or "按星期"
+        self.action_day_off.setText(f"今天不上班（当前：{auto_note}）")
+        self.action_day_work.setText("今天照常上班")
+
+    def set_day_override(self, value: str) -> None:
+        """托盘菜单：把今天钉成休息或上班，再点一次恢复自动。"""
+        today = datetime.now().date()
+        overrides = self.cfg["day_overrides"]
+        current = overrides.get(today.isoformat(), "") if isinstance(overrides, dict) else ""
+        target = "" if current == value else value
+        self.engine.set_day_override(today, target)
+        note = {"off": "今天休息", "work": "今天照常上班", "": "恢复自动"}[target]
+        log(f"今日覆盖：{today} → {note}")
+        self.on_tick()
 
     def toggle_character(self, checked: bool) -> None:
         self.cfg["show_character"] = bool(checked)
@@ -389,7 +419,7 @@ class DeskMate:
 
     def on_tick(self) -> None:
         now = datetime.now()
-        events = self.engine.tick(now)
+        events = self.engine.tick(now, idle.seconds())
         pulse = 0.5 + 0.5 * math.sin(now.timestamp() * 2 * math.pi / 1.9)
         self.card.refresh(self.engine.snapshot, pulse)
         self._update_tooltip()
@@ -444,17 +474,18 @@ class DeskMate:
     def _maybe_wrapup(self, now: datetime) -> None:
         """到下班时间点做一次收尾：关微信 → 回桌面 → 关屏。
 
-        只在下班时刻前后 60 秒内触发一次；自动关机的那天跳过，交给关机流程。
+        只在下班时刻前后 60 秒内触发一次；关机时刻正好压在下班点上才跳过，
+        交给关机流程 —— 晚上 21:30 关机不该把 18:00 的收尾也吃掉。
         """
         if not self.cfg["wrapup_enabled"]:
             return
-        if self.shutdown.target_of(now) is not None:
-            return
-        days = list(self.cfg["work_days"] or [])
-        if not days or now.weekday() not in days:
+        if not self.engine.is_workday(now.date()):
             return
         at = parse_time(self.cfg["off_work"], "18:00")
         target = now.replace(hour=at.hour, minute=at.minute, second=0, microsecond=0)
+        shut = self.shutdown.target_of(now)
+        if shut is not None and abs((shut - target).total_seconds()) <= 120:
+            return
         delta = (now - target).total_seconds()
         today = now.date().isoformat()
         if 0 <= delta <= 60 and self._wrapup_date != today:

@@ -1,0 +1,4 @@
+# 批处理必须是 CRLF：cmd 解析 LF 换行的 .bat 会把多字节中文和 ^ 续行符切错，
+# 表现是「'eskMate\' 不是内部或外部命令」这种莫名其妙的报错
+*.bat text eol=crlf
+*.cmd text eol=crlf

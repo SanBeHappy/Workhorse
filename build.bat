@@ -38,7 +38,7 @@ if errorlevel 1 goto failed
 
 echo.
 echo 完成：dist\DeskMate\DeskMate.exe （发布用 dist\DeskMate.zip）
-echo 别忘了把 dist\DeskMate.zip 传到 GitHub Release（附件名必须是 DeskMate.zip）
+echo 别忘了把 dist\DeskMate.zip 上传到 GitHub Release，附件名必须叫 DeskMate.zip
 pause
 exit /b 0
 
