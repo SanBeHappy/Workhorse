@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import math
-import os
 import sys
 import threading
 import time
@@ -28,7 +27,7 @@ import feishu
 import update
 import wrapup
 from card import MainCard
-from config import APP_TITLE, APP_VERSION, Config, repair_autostart
+from config import APP_TITLE, APP_VERSION, CONFIG_DIR, Config, repair_autostart
 from engine import Engine, parse_time
 from settings import SettingsWindow
 from shutdown import ShutdownScheduler, WARN_BEFORE
@@ -48,13 +47,43 @@ from toast import (
 SERVER_NAME = "DeskMate.SingleInstance.v1"
 TICK_MS = 250
 
-LOG_FILE = Path(os.environ.get("APPDATA") or Path.home()) / "DeskMate" / "error.log"
+LOG_FILE = CONFIG_DIR / "error.log"
+LOG_MAX_BYTES = 512 * 1024      # 满了就轮成 error.log.1，只留一份旧的
+
+
+def _rotate_log() -> None:
+    """日志过大时轮转一次。
+
+    便携模式下日志跟着程序目录走，放在 U 盘或同步盘里长期不清会一直涨；
+    留一份上一代就够排查，也不占地方。
+    """
+    try:
+        if LOG_FILE.stat().st_size < LOG_MAX_BYTES:
+            return
+    except OSError:
+        return
+    backup = LOG_FILE.with_name(LOG_FILE.name + ".1")
+    try:
+        backup.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
+    try:
+        LOG_FILE.rename(backup)
+    except OSError:
+        pass
 
 
 def log(message: str) -> None:
-    """轻量日志，方便排查启动异常（打包后没有控制台）。"""
+    """轻量日志，方便排查启动异常（打包后没有控制台）。
+
+    写在与配置同一个目录：便携模式下（exe 旁边有 portable.txt）日志一起跟着走，
+    拷到别的机器上还能看到上一次的运行记录。
+    """
     try:
         LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _rotate_log()
         with LOG_FILE.open("a", encoding="utf-8") as handle:
             handle.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}  {message}\n")
     except Exception:

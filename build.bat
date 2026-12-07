@@ -13,6 +13,10 @@ if not errorlevel 1 (
   ping -n 3 127.0.0.1 >nul
 )
 
+rem 先自己删一次旧输出：PyInstaller 的 COLLECT 用 shutil.rmtree 清目录，
+rem 碰上带批量删除保护的环境会被拦下，表现为「打包失败」
+".venv\Scripts\python.exe" -c "import shutil; shutil.rmtree('dist/DeskMate', ignore_errors=True)" >nul 2>&1
+
 rem --onedir：产出 dist\DeskMate\ 目录，运行时不再往 Temp 解压 _MEI 临时目录
 ".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --onedir --noconsole ^
   --name "DeskMate" ^
@@ -37,7 +41,7 @@ echo 正在核对版本并打包 zip...
 if errorlevel 1 goto failed
 
 echo.
-echo 完成：dist\DeskMate\DeskMate.exe （发布用 dist\DeskMate.zip）
+echo 完成：dist\DeskMate\DeskMate.exe (发布用 dist\DeskMate.zip)
 echo 别忘了把 dist\DeskMate.zip 上传到 GitHub Release，附件名必须叫 DeskMate.zip
 pause
 exit /b 0

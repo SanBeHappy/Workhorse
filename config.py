@@ -9,18 +9,27 @@ from pathlib import Path
 
 APP_NAME = "DeskMate"
 APP_TITLE = "工位伴侣"
-APP_VERSION = "1.0.37"
+APP_VERSION = "1.0.38"
+
+def is_portable() -> bool:
+    """是不是便携模式：打包运行 + exe 旁边有 portable.txt。
+
+    便携版是「拷到别人机器上直接跑」的场景，不该去动**对方机器**的开机自启 ——
+    否则临时目录一删，那台机器的自启就指向一个不存在的路径了。
+    """
+    if not getattr(sys, "frozen", False):
+        return False
+    return (Path(sys.executable).resolve().parent / "portable.txt").exists()
+
 
 def _resolve_data_dir() -> Path:
-    """默认存 %APPDATA%；如果 exe 旁边有 portable.txt，就存到 exe 同级的 DeskMate-data。
+    """默认存 %APPDATA%；便携模式存到 exe 同级的 DeskMate-data。
 
-    便携用法：把 exe 和一个空的 portable.txt 放在一起，配置、主题都会跟着走，
+    便携用法：把 exe 和一个空的 portable.txt 放在一起，配置和日志都跟着走，
     整个文件夹拷到别的电脑就能继续用。
     """
-    if getattr(sys, "frozen", False):
-        exe_dir = Path(sys.executable).resolve().parent
-        if (exe_dir / "portable.txt").exists():
-            return exe_dir / "DeskMate-data"
+    if is_portable():
+        return Path(sys.executable).resolve().parent / "DeskMate-data"
     return Path(os.environ.get("APPDATA") or Path.home()) / APP_NAME
 
 
@@ -183,6 +192,9 @@ def repair_autostart() -> str:
     """
     if not getattr(sys, "frozen", False):
         # 开发/调试运行时路径是 pythonw + main.py，别把用户的自启改成这个
+        return ""
+    if is_portable():
+        # 便携版跑在别人机器上，不去碰那台机器的自启设置
         return ""
     current = autostart_command()
     if not current:

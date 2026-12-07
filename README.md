@@ -85,9 +85,11 @@ Windows 桌面挂件，Python + PySide6 写成，解压即用，不需要装环�
 
 ### 数据存在哪
 
-默认在 `%APPDATA%\DeskMate`（配置、错误日志）。
+默认在 `%APPDATA%\DeskMate`（`config.json` 和 `error.log`）。
 
-**便携模式**：把空的 `portable.txt` 放在 `DeskMate.exe` 旁边，配置就写到同级的 `DeskMate-data\`，整个文件夹拷到别的电脑可以直接用。
+**便携模式**：把空的 `portable.txt` 放在 `DeskMate.exe` 旁边，配置和日志都写到同级的 `DeskMate-data\`，整个文件夹拷到别的电脑可以直接用，上一次的运行记录也跟着走。
+
+日志超过 512 KB 会轮转成 `error.log.1`（只留一份旧的），不会无限涨。
 
 ### 系统要求
 
