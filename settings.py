@@ -389,6 +389,25 @@ class SettingsWindow(QDialog):
         body.addSpacing(7)
         self.drink_spin = NumField(5, 180, step=5)
         body.addLayout(self._value_row("间隔", self.drink_spin, "分钟"))
+        body.addSpacing(9)
+        body.addWidget(self._field("生效星期"))
+        body.addSpacing(7)
+        drink_chips = QHBoxLayout()
+        drink_chips.setSpacing(5)
+        self.drink_week: list[QPushButton] = []
+        for name in WEEK_CHIPS:
+            chip = QPushButton(name)
+            chip.setObjectName("chip")
+            chip.setCheckable(True)
+            chip.setFixedSize(50, 32)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setFont(ui_font(13))
+            self.drink_week.append(chip)
+            drink_chips.addWidget(chip)
+        drink_chips.addStretch(1)
+        body.addLayout(drink_chips)
+        body.addSpacing(7)
+        body.addWidget(self._hint("只在选中的星期生效，默认周一到周五"))
         body.addSpacing(14)
         body.addWidget(self._divider())
         body.addSpacing(10)
@@ -634,6 +653,9 @@ class SettingsWindow(QDialog):
         self.away_spin.setValue(int(self.cfg["away_minutes"] or 10))
         self.drink_check.setChecked(bool(self.cfg["drink_enabled"]))
         self.drink_spin.setValue(int(self.cfg["drink_interval"] or 60))
+        drink_days = self.cfg["drink_days"] or []
+        for index, chip in enumerate(self.drink_week):
+            chip.setChecked(index in drink_days)
         self.report_check.setChecked(bool(self.cfg["weekly_report_enabled"]))
         self.report_time.setTime(_to_qtime(self.cfg["weekly_report_time"], "17:40"))
         self.shutdown_check.setChecked(bool(self.cfg["shutdown_enabled"]))
@@ -700,6 +722,9 @@ class SettingsWindow(QDialog):
                 "lunch_end": self.lunch_end.time().toString("HH:mm"),
                 "drink_enabled": self.drink_check.isChecked(),
                 "drink_interval": self.drink_spin.value(),
+                "drink_days": [
+                    i for i, chip in enumerate(self.drink_week) if chip.isChecked()
+                ],
                 "weekly_report_enabled": self.report_check.isChecked(),
                 "weekly_report_time": self.report_time.time().toString("HH:mm"),
                 "shutdown_enabled": self.shutdown_check.isChecked(),

@@ -172,6 +172,50 @@ def main() -> int:
 
     check("距上次喝水是真实值", drink_elapsed_real)
 
+    def drink_weekdays() -> None:
+        """喝水只在设置里勾选的星期生效（默认周一到周五）。"""
+        from datetime import date, datetime
+
+        from config import _copy_defaults
+        from engine import Engine
+
+        assert _copy_defaults()["drink_days"] == [0, 1, 2, 3, 4], "默认应勾选周一到周五"
+
+        class Cfg(dict):
+            def save(self) -> None:
+                pass
+
+        def kinds_on(day: date, drink_days) -> list[str]:
+            cfg = Cfg(_copy_defaults())
+            cfg.update(
+                {
+                    "start_work": "09:30",
+                    "off_work": "18:00",
+                    "drink_enabled": True,
+                    "drink_interval": 30,
+                    "drink_days": drink_days,
+                    "lunch_enabled": False,
+                    "sit_enabled": False,
+                    "weekly_report_enabled": False,
+                    "pre_alert_min": 0,
+                    "work_days": [0, 1, 2, 3, 4],
+                    "holiday_skip": False,
+                    "day_overrides": {},
+                }
+            )
+            eng = Engine(cfg)
+            base = datetime(day.year, day.month, day.day, 9, 30)
+            eng.tick(base)
+            return [e.kind for e in eng.tick(base.replace(hour=10, minute=5))]
+
+        monday, saturday = date(2026, 12, 7), date(2026, 12, 12)
+        assert "drink" in kinds_on(monday, [0, 1, 2, 3, 4]), "周一该提醒喝水"
+        assert "drink" not in kinds_on(saturday, [0, 1, 2, 3, 4]), "周六默认不该提醒"
+        assert "drink" in kinds_on(saturday, [5]), "把周六勾上应能提醒"
+        assert "drink" not in kinds_on(monday, []), "一个都没勾时不该提醒"
+
+    check("喝水生效星期", drink_weekdays)
+
     def away_detection() -> None:
         """键鼠静止超阈值就当人离开，久坐不计时也不催；回来重新计时。"""
         at = _fake_engine(

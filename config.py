@@ -9,7 +9,7 @@ from pathlib import Path
 
 APP_NAME = "DeskMate"
 APP_TITLE = "工位伴侣"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 def is_portable() -> bool:
     """是不是便携模式：打包运行 + exe 旁边有 portable.txt。
@@ -56,9 +56,10 @@ DEFAULTS: dict = {
     # 离座检测：键鼠静止超过 away_minutes 分钟就当人不在，久坐计时暂停
     "away_enabled": True,
     "away_minutes": 10,
-    # 喝水
+    # 喝水：生效星期单独设置，默认周一到周五
     "drink_enabled": True,
     "drink_interval": 30,
+    "drink_days": [0, 1, 2, 3, 4],
     "drink_cups": 0,
     "drink_cups_date": "",
     # 周报

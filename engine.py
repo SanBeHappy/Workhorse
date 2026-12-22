@@ -309,8 +309,15 @@ class Engine:
                     )
 
         # ---- 喝水 ----
-        # 只跟「工作时段」有关，不看久坐开关，也不受「暂停久坐提醒」影响
-        drink_active = workday and start_dt <= now < off_dt and not lunch
+        # 只看「喝水的生效星期」（设置里单独选，默认周一~周五）+ 工作时段；
+        # 不看久坐开关，也不受「暂停久坐提醒」影响
+        raw_drink_days = self.cfg["drink_days"]
+        drink_days = (
+            [int(d) for d in raw_drink_days]
+            if isinstance(raw_drink_days, (list, tuple))
+            else [0, 1, 2, 3, 4]
+        )
+        drink_active = now.weekday() in drink_days and start_dt <= now < off_dt and not lunch
         interval = max(MIN_DRINK_INTERVAL, int(self.cfg["drink_interval"] or 30))
         drink_state = "empty"
         drink_left = 0
