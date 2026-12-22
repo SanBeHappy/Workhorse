@@ -357,6 +357,100 @@ def main() -> int:
 
     check("无重复定义", no_duplicate_defs)
 
+    def multi_frame_assets() -> None:
+        """多帧帧组解析：槽位内 _f2/_f3 与补间 _b 都能被 chain 按序取到。"""
+        import char_theme
+
+        assert char_theme.frame_key("08_tumble_f2") == "08_tumble"
+        assert char_theme.frame_key("33_serve_b") == "33_serve"
+        assert char_theme.frame_key("14_cheek") == "14_cheek"
+
+        expect = {
+            "14_cheek": 3, "16_nap": 4, "06_laugh": 4,
+            "07_stumble": 2, "08_tumble": 4, "09_faceplant": 3,
+            "31_cook": 2, "42_done": 1,
+        }
+        for key, count in expect.items():
+            seen = char_theme.chain(key)
+            assert len(seen) == count, f"{key} 应为 {count} 帧，实际 {seen}"
+
+        frames = char_theme.load_frames()
+        for slot in char_theme.SLOTS:
+            for name in char_theme.chain(slot.key):
+                assert name in frames, f"缺帧: {name}"
+
+        from fish import LIFT_FRAMES
+        for name in LIFT_FRAMES:
+            assert name in frames, f"缺长按拎起素材: {name}"
+
+    check("多帧素材解析", multi_frame_assets)
+
+    def multi_frame_play() -> None:
+        """帧动画播放：待机循环 / 喝水 11 帧 / 拖动 07→08→09 合并时间线。"""
+        from fish import FishState
+
+        f = FishState()
+
+        def walk(seconds: float, dt: float = 0.05) -> list[str]:
+            out: list[str] = []
+            for _ in range(int(round(seconds / dt))):
+                f.tick(dt)
+                if not out or out[-1] != f.expr:
+                    out.append(f.expr)
+            return out
+
+        seen = walk(3.0)
+        assert seen[:3] == ["14_cheek", "14_cheek_f2", "14_cheek_f3"], seen
+
+        f.action = None
+        f._idle_since = f.t
+        f.react("drink")
+        seen = walk(3.4)
+        assert seen[:6] == [
+            "37_hold_cup", "37_hold_cup_b", "38_raise",
+            "38_raise_b", "39_sip", "39_sip_b",
+        ], seen
+        assert "42_done" in seen, seen
+
+        f.action = None
+        f._idle_since = f.t
+        f.begin_drag()
+        log: list[str] = []
+        for _ in range(110):
+            f.drag_step(0, 0, 0.05)
+            if not log or log[-1] != f.expr:
+                log.append(f.expr)
+        expected = [
+            "07_stumble", "07_stumble_b", "08_tumble", "08_tumble_f2",
+            "08_tumble_f3", "08_tumble_b", "09_faceplant",
+            "09_faceplant_f2", "09_faceplant_f3",
+        ]
+        assert log == expected, log
+        f.end_drag()
+        assert f._drag_hold_until > f.t, "停在拖飞段应保持 5 秒"
+        assert f.expr == "09_faceplant_f3"
+
+        # 被拎起：19 → … → 22 逐帧，之后 22_blank ↔ 22_blank_f2 来回
+        f._drag_hold_until = 0.0
+        f._idle_since = f.t
+        f.lift()
+        assert f.expr == "19_shock", f.expr
+        assert f._lift_frame(0.0) == "19_shock"
+        assert f._lift_frame(0.4) == "19_shock_f2"
+        assert f._lift_frame(0.8) == "19_shock_b"
+        assert f._lift_frame(1.6) == "20_struggle_f2"
+        assert f._lift_frame(2.4) == "21_angry"
+        assert f._lift_frame(3.2) == "21_angry_b"
+        assert f._lift_frame(3.6) == "22_blank"
+        assert f._lift_frame(4.2) == "22_blank_f2"
+        assert f._lift_frame(4.8) == "22_blank"
+        seen = walk(4.0)
+        assert "22_blank" in seen and "20_struggle" in seen, seen
+        f.lift_release()
+        assert not f._lifting
+
+    check("多帧播放", multi_frame_play)
+
     def shutdown_api() -> None:
         import shutdown
 
