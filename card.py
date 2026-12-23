@@ -13,11 +13,13 @@ from PySide6.QtGui import (
     QColor,
     QCursor,
     QFont,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
+    QRegion,
 )
 from PySide6.QtWidgets import (
     QSpacerItem,
@@ -94,6 +96,104 @@ def _corner_pix(name: str) -> QPixmap:
         if not pix.isNull():
             _CORNERS[name] = pix
     return pix
+
+
+CORNER_SIZE = 26
+_CORNER_PROFILES: dict[str, tuple[list[int | None], list[int | None]]] | None = None
+
+
+def _corner_profiles() -> dict[str, tuple[list[int | None], list[int | None]]]:
+    """四角饰品的 alpha 轮廓：每行最左/最右不透明列（None = 该行无像素）。
+
+    像素风窗口的圆角不是几何圆角，而是直接按这个轮廓逐行裁出来的 ——
+    角饰的外沿就是窗口的外沿，边框不会露到装饰物外面。
+    """
+    global _CORNER_PROFILES
+    if _CORNER_PROFILES is not None:
+        return _CORNER_PROFILES
+    profiles: dict[str, tuple[list[int | None], list[int | None]]] = {}
+    for key, name in (
+        ("tl", "top_left"),
+        ("tr", "top_right"),
+        ("bl", "bottom_left"),
+        ("br", "bottom_right"),
+    ):
+        pix = _corner_pix(name)
+        if pix.isNull():
+            _CORNER_PROFILES = {}
+            return _CORNER_PROFILES
+        image = pix.toImage().convertToFormat(QImage.Format.Format_ARGB32)
+        mins: list[int | None] = []
+        maxs: list[int | None] = []
+        for y in range(image.height()):
+            xs = [x for x in range(image.width()) if (image.pixel(x, y) >> 24) & 0xFF > 30]
+            mins.append(min(xs) if xs else None)
+            maxs.append(max(xs) if xs else None)
+        profiles[key] = (mins, maxs)
+    _CORNER_PROFILES = profiles
+    return _CORNER_PROFILES
+
+
+_REGION_CACHE: dict[tuple[int, int, int, int, int], QRegion] = {}
+_CHECKER_CACHE: dict[tuple[str, str, int], QPixmap] = {}
+
+
+def _checker_tile(base: QColor, accent: QColor, cell: int = 2) -> QPixmap:
+    """cell×cell 像素为一格的 2×2 棋盘 tile（缓存，避免每帧重建）。"""
+    key = (base.name(), accent.name(), cell)
+    tile = _CHECKER_CACHE.get(key)
+    if tile is not None:
+        return tile
+    tile = QPixmap(cell * 2, cell * 2)
+    tile.fill(base)
+    tp = QPainter(tile)
+    tp.fillRect(0, 0, cell, cell, accent)
+    tp.fillRect(cell, cell, cell, cell, accent)
+    tp.end()
+    _CHECKER_CACHE[key] = tile
+    return tile
+
+
+def _pixel_frame_region(R: QRect, k: int = 0) -> QRegion:
+    """像素框的外轮廓形状：矩形四角按角饰 alpha 轮廓裁，整体向内缩 k 像素。"""
+    key = (R.left(), R.top(), R.width(), R.height(), k)
+    cached = _REGION_CACHE.get(key)
+    if cached is not None:
+        return cached
+    profiles = _corner_profiles()
+    if not profiles:
+        region = QRegion(R.adjusted(k, k, -k, -k))
+        _REGION_CACHE[key] = region
+        return region
+    tlmin = profiles["tl"][0]
+    trmax = profiles["tr"][1]
+    blmin = profiles["bl"][0]
+    brmax = profiles["br"][1]
+    x0, y0, x1, y1 = R.left(), R.top(), R.right(), R.bottom()
+    size = CORNER_SIZE
+    region = QRegion()
+    for y in range(y0 + k, y1 - k + 1):
+        left, right = x0, x1
+        i = y - y0
+        if 0 <= i < min(size, len(tlmin)):
+            if tlmin[i] is not None:
+                left = max(left, x0 + tlmin[i])
+            if trmax[i] is not None:
+                right = min(right, x1 - (size - 1 - trmax[i]))
+        j = y - (y1 - size + 1)
+        if 0 <= j < min(size, len(blmin)):
+            if blmin[j] is not None:
+                left = max(left, x0 + blmin[j])
+            if brmax[j] is not None:
+                right = min(right, x1 - (size - 1 - brmax[j]))
+        left += k
+        right -= k
+        if right >= left:
+            region = region.united(QRect(left, y, right - left + 1, 1))
+    if len(_REGION_CACHE) >= 24:
+        _REGION_CACHE.clear()
+    _REGION_CACHE[key] = region
+    return region
 
 
 def _heart_pix(name: str) -> QPixmap:
@@ -798,93 +898,86 @@ class MainCard(QWidget):
         return grad
 
     def _paint_pixel_frame(self, painter, rect: QRectF) -> None:
+        """像素风边框：外轮廓按四角饰品的 alpha 轮廓逐行裁，角饰就是窗口的角。
+
+        由外到内：2px 深蓝轮廓 → 8px 棋盘抖动金属带（上/左亮、下/右暗）
+        → 1px 内暗线 → 面板（棋盘底纹 + 扫描线）。四角饰压在外沿、底部菱形饰压在底边。
+        """
         st = S()
-        outline = QColor("#20263F")
-        inner = QColor("#151A2E")
+        R = rect.toRect()
+        x0, y0, x1, y1 = R.left(), R.top(), R.right(), R.bottom()
+        width, height = x1 - x0 + 1, y1 - y0 + 1
+
+        outline = QColor("#0D0F26")     # 与角饰的外轮廓同色
+        band = QColor("#C2CEE8")
+        hi = QColor("#F4F6FA")
+        shade = QColor("#8B96B8")
+        shade_hi = QColor("#A9B5D2")
+        band_w = 8
+        cell = 2
         pane = QColor(st.bg)
 
         painter.save()
-        # 像素金属：关掉抗锯齿，圆角自然变成阶梯边
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         painter.setPen(Qt.PenStyle.NoPen)
 
-        outline = QColor("#1B2340")
-        band = QColor("#C2CEE8")
-        hi = QColor("#E9EFFC")
-        shade = QColor("#8B96B8")
-        inner = QColor("#161B30")
-        pane = QColor(st.bg)
+        # 1) 外轮廓（形状 = 四角饰品的像素轮廓，不是几何圆角）
+        painter.setClipRegion(_pixel_frame_region(R, 0))
+        painter.fillRect(R, outline)
+        # 2) 浅蓝底带
+        painter.setClipRegion(_pixel_frame_region(R, 2))
+        painter.fillRect(R, band)
+        # 3) 棋盘抖动金属带：上/左亮格，下/右暗格
+        painter.setClipRegion(_pixel_frame_region(R, 2))
+        painter.setBrush(QBrush(_checker_tile(band, hi, cell)))
+        painter.drawRect(QRect(x0 + 2, y0 + 2, width - 4, band_w))
+        painter.drawRect(QRect(x0 + 2, y0 + 2, band_w, height - 4))
+        painter.setBrush(QBrush(_checker_tile(shade, shade_hi, cell)))
+        painter.drawRect(QRect(x0 + 2, y1 - 1 - band_w, width - 4, band_w))
+        painter.drawRect(QRect(x1 - 1 - band_w, y0 + 2, band_w, height - 4))
+        # 4) 内暗线
+        painter.setClipRegion(_pixel_frame_region(R, 2 + band_w))
+        painter.fillRect(R, outline)
+        # 5) 面板：底色 + 棋盘底纹 + 扫描线
+        kp = 3 + band_w
+        pane_R = R.adjusted(kp, kp, -kp, -kp)
+        painter.setClipRegion(_pixel_frame_region(R, kp))
+        painter.fillRect(R, pane)
+        if st.dither:
+            tile = QPixmap(2, 2)
+            tile.fill(pane)
+            tp = QPainter(tile)
+            light = pane.lighter(142)
+            tp.fillRect(0, 0, 1, 1, light)
+            tp.fillRect(1, 1, 1, 1, light)
+            tp.end()
+            painter.setBrush(QBrush(tile))
+            painter.drawRect(pane_R)
+        if st.scanlines:
+            painter.setPen(QPen(QColor(0, 0, 0, 22), 1))
+            y = pane_R.top()
+            while y <= pane_R.bottom():
+                painter.drawLine(QPointF(pane_R.left(), y), QPointF(pane_R.right(), y))
+                y += 4
+        painter.setClipping(False)
 
-        painter.setBrush(outline)
-        painter.drawRoundedRect(rect, 10, 10)
-        painter.setBrush(band)
-        painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 9, 9)
-
-        # 2px 倒角：上/左高光，下/右投影
-        painter.setBrush(hi)
-        painter.drawRect(QRectF(rect.left() + 2, rect.top() + 2, rect.width() - 4, 2))
-        painter.drawRect(QRectF(rect.left() + 2, rect.top() + 2, 2, rect.height() - 4))
-        painter.setBrush(shade)
-        painter.drawRect(
-            QRectF(rect.left() + 2, rect.bottom() - 4, rect.width() - 4, 2)
-        )
-        painter.drawRect(
-            QRectF(rect.right() - 4, rect.top() + 2, 2, rect.height() - 4)
-        )
-
-        # 内暗线 + 面板
-        painter.setBrush(inner)
-        painter.drawRoundedRect(rect.adjusted(7, 7, -7, -7), 6, 6)
-        inner_rect = rect.adjusted(9, 9, -9, -9)
-        if st.dither or st.scanlines:
-            painter.setBrush(pane)
-            painter.drawRoundedRect(inner_rect, 5, 5)
-            painter.save()
-            clip = QPainterPath()
-            clip.addRoundedRect(inner_rect, 5, 5)
-            painter.setClipPath(clip)
-            if st.dither:
-                tile = QPixmap(2, 2)
-                tile.fill(pane)
-                tp = QPainter(tile)
-                light = pane.lighter(142)
-                tp.fillRect(0, 0, 1, 1, light)
-                tp.fillRect(1, 1, 1, 1, light)
-                tp.end()
-                painter.setBrush(QBrush(tile))
-                painter.drawRect(inner_rect)
-            if st.scanlines:
-                painter.setPen(QPen(QColor(0, 0, 0, 22), 1))
-                y = int(inner_rect.top())
-                while y < inner_rect.bottom():
-                    painter.drawLine(
-                        QPointF(inner_rect.left(), y), QPointF(inner_rect.right(), y)
-                    )
-                    y += 4
-            painter.restore()
-        else:
-            painter.setBrush(pane)
-            painter.drawRoundedRect(inner_rect, 5, 5)
-
-        out = 4
-        cap = 26
-        # 文件名就是角落位置，直接按名字放
-        spots = (
-            ("top_left", rect.left() - out, rect.top() - out),
-            ("top_right", rect.right() - (cap - out), rect.top() - out),
-            ("bottom_left", rect.left() - out, rect.bottom() - (cap - out)),
-            ("bottom_right", rect.right() - (cap - out), rect.bottom() - (cap - out)),
-        )
+        # 四角饰品：外沿与窗口外沿对齐（不再外凸 4px）
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        for name, x, y in spots:
+        gap = CORNER_SIZE - 1
+        spots = (
+            ("top_left", x0, y0),
+            ("top_right", x1 - gap, y0),
+            ("bottom_left", x0, y1 - gap),
+            ("bottom_right", x1 - gap, y1 - gap),
+        )
+        for name, sx, sy in spots:
             pix = _corner_pix(name)
-            if pix.isNull():
-                continue
-            painter.drawPixmap(QPointF(x, y), pix)
+            if not pix.isNull():
+                painter.drawPixmap(QPointF(sx, sy), pix)
 
         # 底部中央装饰：直接用素材，1:1 不缩放，压在底边上
-        mid = rect.center().x()
-        base = rect.bottom() - 4
+        mid = R.center().x()
+        base = y1 - 4
         orn = _ornament_pix()
         if not orn.isNull():
             painter.drawPixmap(
